@@ -304,9 +304,12 @@ function solvePuzzle(W, H, rows, cols) {
     }
   }
   if (countUnknown(grid) > 0) {
-    // DFS is blind on the big puzzles, so give it only a small sub-budget
-    // past the probing work; the cap still bounds the whole puzzle.
-    const dfsCap = Math.min(cap, work.n + area * 20000);
+    // DFS is blind on the big puzzles, so size its sub-budget by how
+    // close the puzzle is to solved: generous when few cells are left
+    // (it can finish then), tiny when thousands remain (it cannot).
+    const left = countUnknown(grid);
+    const perCell = left < 100 ? 40000 : left < 300 ? 20000 : 5000;
+    const dfsCap = Math.min(cap, work.n + area * perCell);
     const res = dfs(grid, W, H, rows, cols, work, dfsCap);
     if (res && res.solved) return res.solved;
     if (res && res.partial) return res.partial;
