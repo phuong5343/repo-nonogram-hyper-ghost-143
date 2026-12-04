@@ -1,6 +1,6 @@
 'use strict';
 /* Nonogram solver: exact DP line solving + propagation fixpoint +
-   failed-literal / consensus probing + deterministic DFS.
+   failed-literal / consensus probing over every unknown cell + DFS.
    Work is budgeted in solver steps (never wall clock), so output is
    byte-identical across runs. Plain JS, Node 22, no dependencies. */
 const fs = require('node:fs');
@@ -25,6 +25,27 @@ function parsePuzzle(text) {
   return { W, H, rows, cols };
 }
 
+/* Reused scratch buffers for the line DP (solveLine is never re-entrant). */
+let scratchP = null;
+let scratchS = null;
+let scratchEmp = null;
+let scratchDiff = null;
+let scratchSize = 0;
+let scratchN = 0;
+function ensureScratch(k, n) {
+  const need = (k + 1) * (n + 1);
+  if (need > scratchSize) {
+    scratchSize = need;
+    scratchP = new Uint8Array(need);
+    scratchS = new Uint8Array(need);
+  }
+  if (n + 1 > scratchN) {
+    scratchN = n + 1;
+    scratchEmp = new Int32Array(scratchN);
+    scratchDiff = new Int32Array(scratchN);
+  }
+}
+
 /* Exact line solver.
    clue: block lengths. known: Int8Array length n, -1 unknown / 0 empty / 1 filled.
    Returns Int8Array forced (-1 unknown, 0, 1) or null on contradiction.
@@ -33,9 +54,12 @@ function solveLine(clue, known, n, work) {
   const k = clue.length;
   const stride = n + 1;
   work.n += (k + 1) * stride * 2 + k * n * 2 + n;
-  const P = new Uint8Array((k + 1) * stride);
-  const S = new Uint8Array((k + 1) * stride);
-  const empPref = new Int32Array(n + 1);
+  ensureScratch(k, n);
+  const P = scratchP;
+  const S = scratchS;
+  const empPref = scratchEmp;
+  const diff = scratchDiff;
+  empPref[0] = 0;
   for (let i = 0; i < n; i++) empPref[i + 1] = empPref[i] + (known[i] === 0 ? 1 : 0);
   const noEmpty = (a, b) => empPref[b] - empPref[a] === 0;
   // P[i][s]: first i blocks fit inside cells [0, s).
@@ -45,6 +69,7 @@ function solveLine(clue, known, n, work) {
     const b = clue[i - 1];
     const base = i * stride;
     const prev = (i - 1) * stride;
+    P[base] = 0;
     for (let s = 1; s <= n; s++) {
       let v = 0;
       if (known[s - 1] !== 1 && P[base + s - 1]) v = 1;
@@ -61,6 +86,7 @@ function solveLine(clue, known, n, work) {
     const b = clue[i];
     const base = i * stride;
     const next = (i + 1) * stride;
+    S[base + n] = 0;
     for (let s = n - 1; s >= 0; s--) {
       let v = 0;
       if (known[s] !== 1 && S[base + s + 1]) v = 1;
@@ -71,7 +97,7 @@ function solveLine(clue, known, n, work) {
   }
   if (!P[k * stride + n]) return null;
   // Cells that can be filled: sweep valid placements of each block.
-  const diff = new Int32Array(n + 1);
+  for (let i = 0; i <= n; i++) diff[i] = 0;
   for (let i = 0; i < k; i++) {
     const b = clue[i];
     const pbase = i * stride;
@@ -159,10 +185,11 @@ function countUnknown(grid) {
   return t;
 }
 
-/* One probing round: try both values for the most-constrained unknown
-   cells; force a value when one side contradicts, adopt cells both sides
-   agree on (consensus). Returns true if anything was adopted,
-   false if nothing to do / nothing adopted, 'over' if the work cap hit. */
+/* One probing round over every unknown cell (most-constrained first):
+   try both values; force a value when one side contradicts, adopt cells
+   both sides agree on (consensus). Returns the number of cells adopted,
+   0 if nothing to do / nothing adopted, -1 on the impossible
+   both-sides-contradict. */
 function probeRound(grid, W, H, rows, cols, work, cap) {
   const rowUnk = new Int32Array(H);
   const colUnk = new Int32Array(W);
@@ -177,14 +204,12 @@ function probeRound(grid, W, H, rows, cols, work, cap) {
       if (grid[r * W + c] === -1) cells.push([rowUnk[r] + colUnk[c], r, c]);
     }
   }
-  if (cells.length === 0) return false;
+  if (cells.length === 0) return 0;
   cells.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
   const TRIAL_CAP = 600000;
-  const MAX_CELLS = 24;
-  let adopted = false;
-  const limit = Math.min(MAX_CELLS, cells.length);
-  for (let i = 0; i < limit; i++) {
-    if (work.n >= cap) return adopted ? true : 'over';
+  let adopted = 0;
+  for (let i = 0; i < cells.length; i++) {
+    if (work.n >= cap) return adopted;
     const r = cells[i][1];
     const c = cells[i][2];
     const idx = r * W + c;
@@ -195,17 +220,17 @@ function probeRound(grid, W, H, rows, cols, work, cap) {
     const g0 = grid.slice();
     g0[idx] = 0;
     const r0 = propagate(g0, W, H, rows, cols, work, work.n + TRIAL_CAP, [idx]);
-    if (r1 === false && r0 === false) return 'over'; // cannot happen; bail safely
+    if (r1 === false && r0 === false) return -1; // cannot happen; bail safely
     if (r1 === false) {
       grid[idx] = 0;
       propagate(grid, W, H, rows, cols, work, cap, [idx]);
-      adopted = true;
+      adopted++;
       continue;
     }
     if (r0 === false) {
       grid[idx] = 1;
       propagate(grid, W, H, rows, cols, work, cap, [idx]);
-      adopted = true;
+      adopted++;
       continue;
     }
     if (r1 === 'over' || r0 === 'over') continue; // inconclusive trial
@@ -217,7 +242,7 @@ function probeRound(grid, W, H, rows, cols, work, cap) {
       }
     }
     if (fresh.length > 0) {
-      adopted = true;
+      adopted += fresh.length;
       propagate(grid, W, H, rows, cols, work, cap, fresh);
     }
   }
@@ -261,22 +286,28 @@ function dfs(grid, W, H, rows, cols, work, cap) {
 
 function solvePuzzle(W, H, rows, cols) {
   const area = W * H;
-  const cap = Math.max(2000000, area * 3000);
+  const cap = Math.max(2000000, area * 100000);
   const work = { n: 0 };
   const grid = new Int8Array(area).fill(-1);
   const pr = propagate(grid, W, H, rows, cols, work, cap, null);
   if (pr === true) {
     let rounds = 0;
     while (rounds < 40 && work.n < cap) {
-      const res = probeRound(grid, W, H, rows, cols, work, cap);
-      if (res !== true) break;
+      const adopted = probeRound(grid, W, H, rows, cols, work, cap);
+      if (adopted <= 0) break;
       rounds++;
+      // A round that adopts almost nothing on a still-large puzzle is
+      // stalling: probing cannot bootstrap it, so stop burning rounds.
+      if (adopted < 8 && countUnknown(grid) > 500) break;
       const pr2 = propagate(grid, W, H, rows, cols, work, cap, null);
       if (pr2 !== true) break;
     }
   }
   if (countUnknown(grid) > 0) {
-    const res = dfs(grid, W, H, rows, cols, work, cap);
+    // DFS is blind on the big puzzles, so give it only a small sub-budget
+    // past the probing work; the cap still bounds the whole puzzle.
+    const dfsCap = Math.min(cap, work.n + area * 20000);
+    const res = dfs(grid, W, H, rows, cols, work, dfsCap);
     if (res && res.solved) return res.solved;
     if (res && res.partial) return res.partial;
   }
